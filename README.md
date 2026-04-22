@@ -16,11 +16,12 @@ There is **no** official HS 2017 ↔ HS 2022 bridge in this repo; schemes are li
 
 ## 1. Database schema
 
-In the Supabase SQL editor, run the migration:
+In the Supabase SQL editor, run migrations **in order** (oldest first):
 
-[supabase/migrations/20250421000000_init.sql](supabase/migrations/20250421000000_init.sql)
+1. [supabase/migrations/20250421000000_init.sql](supabase/migrations/20250421000000_init.sql) — legacy generic tables (optional if you only use the domain schema below on a fresh project).
+2. [supabase/migrations/20250422000000_domain_schema.sql](supabase/migrations/20250422000000_domain_schema.sql) — **authoritative**: drops the legacy tables and creates per-taxonomy node tables (`cpc_2_1_node`, `hs_2017_node`, `hs_2022_node`, `isic_rev_4_node`) with nullable `embedding_label` / `embedding_hierarchy` (`vector(1536)`), plus map tables `cpc21_hs2017_map` and `cpc21_isic_rev4_map`, and **read-only** RLS for `anon` / `authenticated`.
 
-This creates `classification`, `node`, and `correspondence` tables with **read-only** RLS for `anon` and `authenticated` users.
+On a **new** project you can run only `20250422000000_domain_schema.sql` if the legacy migration was never applied (it contains `drop table if exists` for the old names).
 
 ## 2. Environment variables
 
@@ -44,11 +45,14 @@ The ingest script never runs in the browser; keep the service role key out of gi
 
 From the repository root, with data files in place (`HS2017.json`, `ISIC_REV_4.txt`, `data/HS2022.json`, `data/CPC21-HS2017.csv`, optional `data/CPC_Ver_2.1_Exp_Notes_Updated_3Apr2025.xlsx`, and `CPC2.1_to_ISIC4.txt` at root):
 
+From the **repository root** (after `npm install` inside `web/` once):
+
 ```bash
-cd web
-npm install
+cd web && npm install && cd ..
 npm run ingest
 ```
+
+Or only from `web/`: `cd web && npm run ingest`
 
 If `data/CPC_Ver_2.1_Exp_Notes_Updated_3Apr2025.xlsx` is present (sheet `CPC2.1` is used when parsing), CPC labels are taken from it; otherwise CPC nodes are built from correspondence codes with a prefix tree and generic labels.
 
@@ -70,7 +74,8 @@ URL query parameters `?scheme=hs_2017&code=010121` (example) reflect the current
 | `web/` | Vite + React application |
 | `web/scripts/ingest/` | Node ingest pipeline (`npm run ingest`) |
 | `supabase/migrations/` | SQL for Supabase |
+| `web/src/schemeConfig.ts` | Scheme → Supabase table names for the UI |
 
 ## Later: semantic search
 
-Vector search (e.g. `pgvector`) was deferred. You can add an `embedding` column to `node` and a search UI without changing the deterministic correspondence behaviour.
+Each `*_node` table already has two nullable **pgvector** columns (`embedding_label`, `embedding_hierarchy`, 1536 dims) for future backfill; the UI does not use them yet.
