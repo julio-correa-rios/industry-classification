@@ -1,15 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { cpcMapCpcKeyForQuery } from '../lib/cpcMapQuery'
 import { supabase, isSupabaseConfigured } from '../lib/supabase'
-import type { ClassificationRow, CorrespondenceRow, NodeRow } from '../types'
+import { SCHEME_ORDER, SCHEMES, type SchemeSlug, isSchemeSlug } from '../schemeConfig'
+import type { MapEdge, NodeRow, SchemeOption } from '../types'
 import { TreePanel } from './TreePanel'
 import { DetailPanel } from './DetailPanel'
-
-const SCHEME_ORDER = ['hs_2017', 'hs_2022', 'isic_4', 'cpc_2_1'] as const
-
-function schemeRank(slug: string): number {
-  const i = SCHEME_ORDER.indexOf(slug as (typeof SCHEME_ORDER)[number])
-  return i === -1 ? 999 : i
-}
 
 function readUrl(): { scheme: string | null; code: string | null } {
   const q = new URLSearchParams(window.location.search)
@@ -23,55 +18,235 @@ function writeUrl(scheme: string, code: string) {
   window.history.replaceState({}, '', u)
 }
 
+function schemeRank(slug: string): number {
+  const i = SCHEME_ORDER.indexOf(slug as SchemeSlug)
+  return i === -1 ? 999 : i
+}
+
+/** PostgREST often caps at 1000 rows; .limit(100000) does not override. Page until all rows load. */
+async function fetchAllNodeRows(table: string): Promise<{ rows: NodeRow[]; error: string | null }> {
+  if (!supabase) return { rows: [], error: null }
+  const rows: NodeRow[] = []
+  const pageSize = 1000
+  let from = 0
+  for (;;) {
+    const { data, error } = await supabase
+      .from(table)
+      .select('id, code, label, parent_code, level, is_leaf')
+      .order('code')
+      .range(from, from + pageSize - 1)
+    if (error) {
+      return { rows, error: error.message }
+    }
+    const batch = (data ?? []) as NodeRow[]
+    rows.push(...batch)
+    if (batch.length < pageSize) break
+    from += pageSize
+  }
+  return { rows, error: null }
+}
+
+async function loadLabelsForCodes(
+  table: string,
+  codes: string[],
+): Promise<Map<string, string>> {
+  if (!supabase) return new Map()
+  const out = new Map<string, string>()
+  const uniq = [...new Set(codes)]
+  for (let i = 0; i < uniq.length; i += 500) {
+    const chunk = uniq.slice(i, i + 500)
+    const { data, error } = await supabase.from(table).select('code, label').in('code', chunk)
+    if (error) continue
+    for (const row of (data ?? []) as { code: string; label: string }[]) {
+      out.set(row.code, row.label)
+    }
+  }
+  return out
+}
+
 export function Explorer() {
-  const [classifications, setClassifications] = useState<ClassificationRow[]>([])
-  const [slug, setSlug] = useState<string>(SCHEME_ORDER[0])
+  const [slug, setSlug] = useState<SchemeSlug>(SCHEME_ORDER[0])
   const [nodes, setNodes] = useState<NodeRow[]>([])
   const [selected, setSelected] = useState<NodeRow | null>(null)
-  const [corr, setCorr] = useState<CorrespondenceRow[]>([])
-  const [targetClassById, setTargetClassById] = useState<Map<string, ClassificationRow>>(new Map())
-  const [targetLabels, setTargetLabels] = useState<Map<string, string>>(new Map())
+  const [edges, setEdges] = useState<MapEdge[]>([])
   const [filter, setFilter] = useState('')
   const [loading, setLoading] = useState(() => Boolean(isSupabaseConfigured()))
   const [error, setError] = useState<string | null>(null)
   const [mapsLoading, setMapsLoading] = useState(false)
 
-  const classification = useMemo(
-    () => classifications.find((c) => c.slug === slug) ?? null,
-    [classifications, slug],
+  const schemeList: SchemeOption[] = useMemo(
+    () => SCHEME_ORDER.map((s) => ({ slug: s, label: SCHEMES[s].label, version: SCHEMES[s].version })),
+    [],
   )
 
-  const sortedClassifications = useMemo(
-    () => [...classifications].sort((a, b) => schemeRank(a.slug) - schemeRank(b.slug)),
-    [classifications],
+  const sortedSchemes = useMemo(
+    () => [...schemeList].sort((a, b) => schemeRank(a.slug) - schemeRank(b.slug)),
+    [schemeList],
   )
 
-  const loadNodesForSlug = useCallback(async (s: string) => {
+  const schemeLabel = useMemo(
+    () => `${SCHEMES[slug].label} ${SCHEMES[slug].version}`,
+    [slug],
+  )
+
+  const nodeTable = SCHEMES[slug].nodeTable
+
+  const loadNodesForSlug = useCallback(async (s: SchemeSlug) => {
     if (!supabase) return
     setLoading(true)
     setError(null)
-    const { data: cls, error: ec } = await supabase
-      .from('classification')
-      .select('id')
-      .eq('slug', s)
-      .maybeSingle()
-    if (ec || !cls) {
-      setLoading(false)
-      if (ec) setError(ec.message)
-      return
-    }
-    const { data, error: e } = await supabase
-      .from('node')
-      .select('id, classification_id, code, label, parent_code, level, is_leaf')
-      .eq('classification_id', (cls as { id: string }).id)
-      .order('code')
-      .limit(100000)
+    const t = SCHEMES[s].nodeTable
+    const { rows, error: err } = await fetchAllNodeRows(t)
     setLoading(false)
-    if (e) {
-      setError(e.message)
+    if (err) {
+      setError(err)
       return
     }
-    setNodes((data ?? []) as NodeRow[])
+    setNodes(rows)
+  }, [])
+
+  const fetchMapEdges = useCallback(async (s: SchemeSlug, code: string): Promise<MapEdge[]> => {
+    if (!supabase) return []
+    if (s === 'hs_2022') return []
+
+    if (s === 'hs_2017') {
+      const { data, error } = await supabase
+        .from('cpc21_hs2017_map')
+        .select('hs_2017_code, cpc_code, hs_partial, cpc_partial')
+        .eq('hs_2017_code', code)
+      if (error) return []
+      const rows = (data ?? []) as {
+        hs_2017_code: string
+        cpc_code: string
+        hs_partial: boolean
+        cpc_partial: boolean
+      }[]
+      const cpcCodes = rows.map((r) => r.cpc_code)
+      const labels = await loadLabelsForCodes('cpc_2_1_node', cpcCodes)
+      return rows.map((r) => ({
+        id: `hscpc-${r.hs_2017_code}-${r.cpc_code}`,
+        targetScheme: `${SCHEMES.cpc_2_1.label} (${SCHEMES.cpc_2_1.version})`,
+        targetCode: r.cpc_code,
+        targetLabel: labels.get(r.cpc_code) ?? r.cpc_code,
+        selectedPartial: r.hs_partial,
+        mappedPartial: r.cpc_partial,
+        selectedScheme: 'hs_2017',
+        mappedScheme: 'cpc_2_1',
+      }))
+    }
+
+    if (s === 'cpc_2_1') {
+      const cpcKey = cpcMapCpcKeyForQuery(code)
+      const cpcHsq = (() => {
+        let q = supabase
+          .from('cpc21_hs2017_map')
+          .select('hs_2017_code, cpc_code, hs_partial, cpc_partial')
+        if (cpcKey.kind === 'exact') {
+          q = q.eq('cpc_code', cpcKey.value)
+        } else {
+          q = q.like('cpc_code', `${cpcKey.value}%`).limit(20_000)
+        }
+        return q
+      })()
+      const cpcIsicq = (() => {
+        let q = supabase
+          .from('cpc21_isic_rev4_map')
+          .select('cpc_code, isic_code, cpc_partial, isic_partial')
+        if (cpcKey.kind === 'exact') {
+          q = q.eq('cpc_code', cpcKey.value)
+        } else {
+          q = q.like('cpc_code', `${cpcKey.value}%`).limit(20_000)
+        }
+        return q
+      })()
+
+      const out: MapEdge[] = []
+      const { data: hsm, error: eh } = await cpcHsq
+      if (eh && import.meta.env.DEV) {
+        // eslint-disable-next-line no-console
+        console.warn('cpc21_hs2017_map', eh)
+      }
+      if (!eh && hsm) {
+        const hrows = hsm as {
+          hs_2017_code: string
+          cpc_code: string
+          hs_partial: boolean
+          cpc_partial: boolean
+        }[]
+        const hsCodes = hrows.map((r) => r.hs_2017_code)
+        const hLabels = await loadLabelsForCodes('hs_2017_node', hsCodes)
+        for (const r of hrows) {
+          out.push({
+            id: `cpchs-${r.cpc_code}-${r.hs_2017_code}`,
+            targetScheme: `${SCHEMES.hs_2017.label} (${SCHEMES.hs_2017.version})`,
+            targetCode: r.hs_2017_code,
+            targetLabel: hLabels.get(r.hs_2017_code) ?? r.hs_2017_code,
+            selectedPartial: r.cpc_partial,
+            mappedPartial: r.hs_partial,
+            selectedScheme: 'cpc_2_1',
+            mappedScheme: 'hs_2017',
+          })
+        }
+      }
+      const { data: ism, error: ei } = await cpcIsicq
+      if (ei) {
+        if (import.meta.env.DEV) {
+          // eslint-disable-next-line no-console
+          console.warn('cpc21_isic_rev4_map', ei)
+        }
+      }
+      if (!ei && ism) {
+        const irows = ism as {
+          cpc_code: string
+          isic_code: string
+          cpc_partial: boolean
+          isic_partial: boolean
+        }[]
+        const isicCodes = irows.map((r) => r.isic_code)
+        const iLabels = await loadLabelsForCodes('isic_rev_4_node', isicCodes)
+        for (const r of irows) {
+          out.push({
+            id: `cpcic-${r.cpc_code}-${r.isic_code}`,
+            targetScheme: `${SCHEMES.isic_4.label} (${SCHEMES.isic_4.version})`,
+            targetCode: r.isic_code,
+            targetLabel: iLabels.get(r.isic_code) ?? r.isic_code,
+            selectedPartial: r.cpc_partial,
+            mappedPartial: r.isic_partial,
+            selectedScheme: 'cpc_2_1',
+            mappedScheme: 'isic_4',
+          })
+        }
+      }
+      return out
+    }
+
+    if (s === 'isic_4') {
+      const { data, error } = await supabase
+        .from('cpc21_isic_rev4_map')
+        .select('cpc_code, isic_code, cpc_partial, isic_partial')
+        .eq('isic_code', code)
+      if (error) return []
+      const rows = (data ?? []) as {
+        cpc_code: string
+        isic_code: string
+        cpc_partial: boolean
+        isic_partial: boolean
+      }[]
+      const cpcCodes = rows.map((r) => r.cpc_code)
+      const labels = await loadLabelsForCodes('cpc_2_1_node', cpcCodes)
+      return rows.map((r) => ({
+        id: `isiccpc-${r.isic_code}-${r.cpc_code}`,
+        targetScheme: `${SCHEMES.cpc_2_1.label} (${SCHEMES.cpc_2_1.version})`,
+        targetCode: r.cpc_code,
+        targetLabel: labels.get(r.cpc_code) ?? r.cpc_code,
+        selectedPartial: r.isic_partial,
+        mappedPartial: r.cpc_partial,
+        selectedScheme: 'isic_4',
+        mappedScheme: 'cpc_2_1',
+      }))
+    }
+
+    return []
   }, [])
 
   useEffect(() => {
@@ -80,51 +255,34 @@ export function Explorer() {
     }
     void (async () => {
       try {
-        const { data, error: e } = await supabase
-          .from('classification')
-          .select('id, slug, label, version')
-          .order('slug')
-        if (e) throw e
-        const rows = (data ?? []) as ClassificationRow[]
-        setClassifications(rows)
-        if (!rows.length) {
-          setError('No classifications in database. Run npm run ingest after applying the SQL migration.')
-          setLoading(false)
-          return
-        }
-        const first =
-          [...rows].sort((a, b) => schemeRank(a.slug) - schemeRank(b.slug))[0]?.slug ??
-          SCHEME_ORDER[0]
+        const first = SCHEME_ORDER[0]
         const url = readUrl()
-        const startSlug =
-          url.scheme && rows.some((r) => r.slug === url.scheme) ? url.scheme : first
+        const startSlug: SchemeSlug =
+          url.scheme && isSchemeSlug(url.scheme) ? url.scheme : first
         setSlug(startSlug)
 
         setLoading(true)
         setError(null)
-        const startC = rows.find((r) => r.slug === startSlug)
-        if (startC) {
-          const { data: nds, error: en } = await supabase
-            .from('node')
-            .select('id, classification_id, code, label, parent_code, level, is_leaf')
-            .eq('classification_id', startC.id)
-            .order('code')
-            .limit(100000)
-          setLoading(false)
-          if (en) setError(en.message)
-          else setNodes((nds ?? []) as NodeRow[])
+        const t = SCHEMES[startSlug].nodeTable
+        const { rows: nds, error: en } = await fetchAllNodeRows(t)
+        setLoading(false)
+        if (en) {
+          setError(
+            en.includes('relation') || en.includes('does not exist')
+              ? 'Database tables not found. Apply supabase/migrations in order, then run npm run ingest.'
+              : en,
+          )
+          return
+        }
+        setNodes(nds)
 
-          if (url.code && startC) {
-            const { data: n } = await supabase
-              .from('node')
-              .select('*')
-              .eq('classification_id', startC.id)
-              .eq('code', url.code)
-              .maybeSingle()
-            if (n) setSelected(n as NodeRow)
-          }
-        } else {
-          setLoading(false)
+        if (url.code) {
+          const { data: n } = await supabase
+            .from(t)
+            .select('*')
+            .eq('code', url.code)
+            .maybeSingle()
+          if (n) setSelected(n as NodeRow)
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
@@ -134,57 +292,22 @@ export function Explorer() {
   }, [])
 
   useEffect(() => {
-    if (!selected || !classification || !supabase) {
+    if (!selected || !supabase) {
       return
     }
     void (async () => {
       setMapsLoading(true)
-      const { data: links, error: e1 } = await supabase
-        .from('correspondence')
-        .select('*')
-        .eq('source_classification_id', classification.id)
-        .eq('source_code', selected.code)
-      if (e1) {
-        setCorr([])
-        setMapsLoading(false)
-        return
-      }
-      const rows = (links ?? []) as CorrespondenceRow[]
-      setCorr(rows)
-
-      const byClass = new Map<string, Set<string>>()
-      for (const r of rows) {
-        if (!byClass.has(r.target_classification_id)) byClass.set(r.target_classification_id, new Set())
-        byClass.get(r.target_classification_id)!.add(r.target_code)
-      }
-
-      const labelMap = new Map<string, string>()
-      for (const [classId, codes] of byClass) {
-        const codesArr = [...codes]
-        for (let i = 0; i < codesArr.length; i += 500) {
-          const chunk = codesArr.slice(i, i + 500)
-          const { data: nds } = await supabase
-            .from('node')
-            .select('code, label')
-            .eq('classification_id', classId)
-            .in('code', chunk)
-          for (const n of nds ?? []) {
-            labelMap.set(`${classId}:${(n as { code: string }).code}`, (n as { label: string }).label)
-          }
-        }
-      }
-      setTargetLabels(labelMap)
-      const { data: allC } = await supabase.from('classification').select('id, slug, label, version')
-      const m = new Map<string, ClassificationRow>()
-      for (const c of (allC ?? []) as ClassificationRow[]) m.set(c.id, c)
-      setTargetClassById(m)
+      const list = await fetchMapEdges(slug, selected.code)
+      setEdges(list)
       setMapsLoading(false)
     })()
-  }, [selected, classification])
+  }, [selected, slug, fetchMapEdges])
 
   const onSelectScheme = async (next: string) => {
+    if (!isSchemeSlug(next)) return
     setSlug(next)
     setSelected(null)
+    setEdges([])
     writeUrl(next, '')
     await loadNodesForSlug(next)
   }
@@ -195,14 +318,25 @@ export function Explorer() {
   }
 
   if (!isSupabaseConfigured() || !supabase) {
+    const hasUrl = Boolean(import.meta.env.VITE_SUPABASE_URL)
+    const hasAnon = Boolean(import.meta.env.VITE_SUPABASE_ANON_KEY)
     return (
       <div className="explorer">
         <section className="explorer__notice">
           <h1>Industry classification explorer</h1>
           <p>
-            Copy <code>web/.env.example</code> to <code>web/.env.local</code> and set{' '}
-            <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code>.
+            Set <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code> (anon public
+            key) in <code>web/.env.local</code> or in a <code>.env.local</code> at the repository
+            root (same folder as the top-level <code>package.json</code>). Copy from{' '}
+            <code>web/.env.example</code> if needed.
           </p>
+          {import.meta.env.DEV && (
+            <p className="explorer__envhint">
+              Dev check: URL set: {hasUrl ? 'yes' : 'no'} — anon key set: {hasAnon ? 'yes' : 'no'}.
+              After changing env files, stop the dev server (Ctrl+C) and run{' '}
+              <code>npm run dev</code> again.
+            </p>
+          )}
         </section>
       </div>
     )
@@ -220,8 +354,8 @@ export function Explorer() {
               onChange={(e) => void onSelectScheme(e.target.value)}
               disabled={loading}
             >
-              {sortedClassifications.map((c) => (
-                <option key={c.id} value={c.slug}>
+              {sortedSchemes.map((c) => (
+                <option key={c.slug} value={c.slug}>
                   {c.label} {c.version}
                 </option>
               ))}
@@ -240,7 +374,7 @@ export function Explorer() {
         </header>
         {error && <p className="explorer__error">{error}</p>}
         <TreePanel
-          key={slug}
+          key={nodeTable}
           nodes={nodes}
           selectedCode={selected?.code ?? null}
           onSelect={onSelectNode}
@@ -251,10 +385,9 @@ export function Explorer() {
       <main className="explorer__main">
         <DetailPanel
           node={selected}
-          schemeLabel={`${classification?.label ?? ''} ${classification?.version ?? ''}`}
-          correspondence={selected ? corr : []}
-          targetLabels={targetLabels}
-          targetsMeta={targetClassById}
+          schemeLabel={schemeLabel}
+          currentScheme={slug}
+          edges={selected ? edges : []}
           loading={Boolean(selected && mapsLoading)}
         />
       </main>
