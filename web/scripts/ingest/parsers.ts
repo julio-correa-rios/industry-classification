@@ -1,5 +1,10 @@
 import fs from 'node:fs'
-import * as XLSX from 'xlsx'
+import { createRequire } from 'node:module'
+import type { WorkBook } from 'xlsx'
+
+/** Node loads `xlsx` as CJS (`xlsx.js`); ESM named imports are unreliable. */
+const require = createRequire(import.meta.url)
+const xlsx = require('xlsx') as { readFile: (filename: string) => WorkBook; utils: (typeof import('xlsx'))['utils'] }
 
 export type NodeRow = {
   code: string
@@ -94,18 +99,38 @@ export function parseIsicTxt(filePath: string): NodeRow[] {
 }
 
 /**
- * Derive CPC nodes from an Excel UNSD-style export if present.
- * Tries common column names; picks first sheet with a Code column.
+ * Variable-length code as in CPC Ver.2.1 (1–5 digits: section → … → subclass). Do not pad.
  */
-export function parseCpcXlsx(filePath: string): NodeRow[] | null {
+export function cpcNodeCode(s: string): string {
+  const digits = s.replace(/\D/g, '')
+  if (!digits) return ''
+  return digits.length > 5 ? digits.slice(0, 5) : digits
+}
+
+/**
+ * 5-digit subclass form for WCO/UN correspondence files. Pad so map keys match published tables.
+ */
+export function normalizeCpcMapCode(s: string): string {
+  const digits = s.replace(/\D/g, '')
+  if (!digits) return ''
+  return digits.padStart(5, '0').slice(0, 5)
+}
+
+/**
+ * Read CPC2.1 sheet: labels and canonical hierarchy codes. Last row wins if a code appears twice.
+ */
+export function parseCpcXlsx(
+  filePath: string,
+): { labelBy: Map<string, string>; codes: Set<string> } | null {
   if (!fs.existsSync(filePath)) return null
-  const wb = XLSX.readFile(filePath)
-  const sheetName = wb.SheetNames[0]
-  const sheet = wb.Sheets[sheetName]
-  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' })
+  const wb = xlsx.readFile(filePath)
+  const sheetName = wb.SheetNames.includes('CPC2.1') ? 'CPC2.1' : wb.SheetNames[0]!
+  const sheet = wb.Sheets[sheetName]!
+  if (!sheet) return null
+  const rows = xlsx.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' })
   if (rows.length === 0) return null
 
-  const keys = Object.keys(rows[0])
+  const keys = Object.keys(rows[0]!)
   const codeKey =
     keys.find((k) => /^(code|Code|CPC|item)$/i.test(k.trim())) ??
     keys.find((k) => k.toLowerCase().includes('code')) ??
@@ -115,51 +140,63 @@ export function parseCpcXlsx(filePath: string): NodeRow[] | null {
     keys.find((k) => k.toLowerCase().includes('title') || k.toLowerCase().includes('description')) ??
     'Description'
 
-  const raw: { code: string; label: string; level?: number }[] = []
+  const labelBy = new Map<string, string>()
   for (const row of rows) {
     const codeRaw = String(row[codeKey] ?? '').trim()
     if (!codeRaw || codeRaw.toLowerCase() === 'code') continue
-    const code = normalizeCpcCode(codeRaw)
+    const code = cpcNodeCode(codeRaw)
     if (!code) continue
     const label = String(row[titleKey] ?? code).trim() || code
-    raw.push({ code, label: `${code} — ${label}` })
+    labelBy.set(code, `${code} — ${label}`)
   }
-  if (raw.length === 0) return null
-
-  const codes = new Set(raw.map((r) => r.code))
-  return buildCpcNodesFromPrefixes([...codes], raw)
+  if (labelBy.size === 0) return null
+  return { labelBy, codes: new Set(labelBy.keys()) }
 }
 
-export function normalizeCpcCode(s: string): string {
-  const digits = s.replace(/\D/g, '')
-  if (!digits) return ''
-  return digits.padStart(5, '0').slice(0, 5)
+function sortCpcCodes(codes: string[]): string[] {
+  return codes.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
 }
 
-/**
- * Fallback when no XLSX: expand 5-digit CPC codes with implicit prefixes (1–4 digits) so the tree connects.
- */
-export function buildCpcNodesFromCodes(codesInput: Set<string>): NodeRow[] {
-  const leaf = new Set<string>()
-  for (const c of codesInput) {
-    const n = normalizeCpcCode(String(c))
-    if (n) leaf.add(n)
-  }
-  const all = new Set<string>(leaf)
-  for (const code of leaf) {
-    for (let len = code.length - 1; len >= 1; len--) {
-      all.add(code.slice(0, len))
+/** Map-only (no XLSX): 5-digit codes from correspondence + implicit parents. */
+export function buildCpcNodesFromMapCodesOnly(map5: Set<string>): NodeRow[] {
+  const all = new Set<string>()
+  for (const c of map5) {
+    let t: string = c
+    for (;;) {
+      all.add(t)
+      if (t.length <= 1) break
+      t = t.slice(0, -1)
     }
   }
-  const list = [...all].sort()
+  const list = sortCpcCodes([...all])
   const labelRows = list.map((code) => ({
     code,
     label:
-      leaf.has(code) && code.length === 5
+      map5.has(code) && code.length === 5
         ? `${code} — CPC (from correspondence)`
         : `${code} — CPC`,
   }))
   return buildCpcNodesFromPrefixes(list, labelRows)
+}
+
+/**
+ * Full CPC tree from the XLSX when present. Map tables only reference 5-digit subclasses that are
+ * already listed in the official CPC2.1 sheet (so we do not merge map-derived parent chains,
+ * which could introduce ghost nodes like "00" / "00000" when older logic padded codes).
+ */
+export function buildCpcNodeTree(
+  xlsx: { labelBy: Map<string, string>; codes: Set<string> } | null,
+  _map5: Set<string>,
+): NodeRow[] {
+  if (xlsx && xlsx.codes.size > 0) {
+    const list = sortCpcCodes([...xlsx.codes])
+    const labelRows = list.map((code) => ({
+      code,
+      label: xlsx.labelBy.get(code) ?? `${code} — CPC`,
+    }))
+    return buildCpcNodesFromPrefixes(list, labelRows)
+  }
+  return buildCpcNodesFromMapCodesOnly(_map5)
 }
 
 function buildCpcNodesFromPrefixes(
@@ -170,7 +207,7 @@ function buildCpcNodesFromPrefixes(
   const set = new Set(codes)
   const nodes: NodeRow[] = []
 
-  for (const code of [...set].sort()) {
+  for (const code of sortCpcCodes([...set])) {
     let parent: string | null = null
     for (let len = code.length - 1; len >= 1; len--) {
       const pref = code.slice(0, len)
